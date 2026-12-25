@@ -1,730 +1,295 @@
 'use client';
 
-import { useState, useRef, useEffect, useCallback } from 'react';
-import { useDropzone } from 'react-dropzone';
-import {
-  FileText, Send, Upload, Sparkles,
-  Trash2, AlertCircle, Menu, ArrowLeft, Plus, Paperclip, X,
-} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowUp, FileText, Plus, X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
-import { oneDark } from 'react-syntax-highlighter/dist/esm/styles/prism';
-import { cn } from '@/lib/utils';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
 
-interface Message {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  timestamp: Date;
+type Message = { role: 'user' | 'assistant'; content: string };
+type Doc = { id: string; name: string; pdf: PDFDocumentProxy; text: string; ratio: number; messages: Message[] };
+
+const MAX_MB = 20;
+const MAX_CHARS = 800_000;
+
+const TEXT = {
+  ja: {
+    title: 'PDFに質問する', lead: '答えには、もとになったページ番号が付きます。',
+    drop: 'ここにPDFを置く', pick: 'PDFを選ぶ', sample: 'サンプルで試す', add: 'PDFを追加', loading: '読み込んでいます…',
+    note: 'PDFのファイルは送信しません。質問するときに、中の文字だけをAI（Google Gemini）に送ります。',
+    ask: 'このPDFについて質問する', wait: '答えを探しています…', send: '送信', remove: '閉じる', pdf: 'PDF', chat: '質問',
+    sug: ['要点を3つにまとめてください', '数字や日付を表にしてください', '注意することは何ですか？'],
+    eType: 'PDFファイルを選んでください。', eSize: `${MAX_MB}MBまでのPDFを選んでください。`,
+    eText: '文字を読み取れませんでした。スキャンした画像だけのPDFには対応していません。', eOpen: 'このPDFは開けませんでした。',
+    eChat: '答えを取得できませんでした。少し待って、もう一度送ってください。',
+  },
+  en: {
+    title: 'Ask your PDF', lead: 'Every answer shows the page it came from.',
+    drop: 'Drop a PDF here', pick: 'Choose a PDF', sample: 'Try a sample', add: 'Add PDF', loading: 'Opening…',
+    note: 'The PDF file is never uploaded. When you ask a question, only its text is sent to the AI (Google Gemini).',
+    ask: 'Ask about this PDF', wait: 'Looking for the answer…', send: 'Send', remove: 'Close', pdf: 'PDF', chat: 'Questions',
+    sug: ['Summarize it in three points', 'Put the numbers and dates in a table', 'What should I be careful about?'],
+    eType: 'Please choose a PDF file.', eSize: `Please choose a PDF up to ${MAX_MB}MB.`,
+    eText: 'No text could be read. PDFs that are only scanned images are not supported.', eOpen: 'This PDF could not be opened.',
+    eChat: 'Could not get an answer. Please wait a moment and send it again.',
+  },
+};
+
+async function openPdf(data: ArrayBuffer) {
+  const pdfjs = await import('pdfjs-dist');
+  pdfjs.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.js';
+  const pdf = await pdfjs.getDocument({
+    data,
+    cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/cmaps/',
+    cMapPacked: true,
+    standardFontDataUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/standard_fonts/',
+  }).promise;
+  let text = '';
+  let body = 0;
+  for (let n = 1; n <= pdf.numPages && text.length < MAX_CHARS; n++) {
+    const content = await (await pdf.getPage(n)).getTextContent();
+    const page = content.items.map((i) => ('str' in i ? i.str + (i.hasEOL ? '\n' : '') : '')).join('');
+    body += page.trim().length;
+    text += `[PAGE ${n}]\n${page}\n\n`;
+  }
+  const v = (await pdf.getPage(1)).getViewport({ scale: 1 });
+  return { pdf, text: body ? text.slice(0, MAX_CHARS) : '', ratio: v.width / v.height };
 }
 
-interface UploadedDoc {
-  id: string;
-  name: string;
-  size: number;
-  text: string;
-  pages?: number;
+function Page({ pdf, n, ratio, hit }: { pdf: PDFDocumentProxy; n: number; ratio: number; hit: boolean }) {
+  const box = useRef<HTMLDivElement>(null);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const [size, setSize] = useState(ratio);
+
+  useEffect(() => {
+    let stop = false;
+    let task: { cancel: () => void } | undefined;
+    const io = new IntersectionObserver(async ([e]) => {
+      if (!e.isIntersecting) return;
+      io.disconnect();
+      const page = await pdf.getPage(n);
+      const c = canvas.current;
+      if (stop || !c || !box.current) return;
+      const base = page.getViewport({ scale: 1 });
+      setSize(base.width / base.height);
+      const width = Math.max(box.current.clientWidth, 600) * Math.min(window.devicePixelRatio || 1, 2);
+      const viewport = page.getViewport({ scale: width / base.width });
+      c.width = viewport.width;
+      c.height = viewport.height;
+      const t = page.render({ canvasContext: c.getContext('2d')!, viewport });
+      task = t;
+      t.promise.catch(() => {});
+    }, { rootMargin: '600px' });
+    if (box.current) io.observe(box.current);
+    return () => { stop = true; io.disconnect(); task?.cancel(); };
+  }, [pdf, n]);
+
+  return (
+    <div ref={box} className="page" id={`page-${n}`} data-n={n} data-hit={hit} style={{ aspectRatio: String(size) }}>
+      <canvas ref={canvas} />
+    </div>
+  );
 }
 
-const SUGGESTED_QUESTIONS = [
-  'Summarize this document',
-  'What are the key points?',
-  'List the main topics covered',
-  'What conclusions are drawn?',
-];
+// "[p.2]" or "[p.2, p.5]" in an answer becomes one link per page
+const linkPages = (s: string) =>
+  s.replace(/\[(p\.\s*\d+(?:\s*[,、]\s*(?:p\.\s*)?\d+)*)\](?!\()/g, (_, list: string) =>
+    (list.match(/\d+/g) ?? []).map((n) => `[p.${n}](#page-${n})`).join(' '));
 
-const FEATURES = [
-  { icon: '⚡', title: 'Instant answers', desc: 'Get responses in seconds' },
-  { icon: '🎯', title: 'Accurate',     desc: 'Based on your document'  },
-  { icon: '💬', title: 'Chat history', desc: 'Multi-turn conversation' },
-  { icon: '🔒', title: 'Private',      desc: 'Your data stays local'   },
-];
+export default function Home() {
+  const [lang, setLang] = useState<'ja' | 'en'>('ja');
+  const [docs, setDocs] = useState<Doc[]>([]);
+  const [activeId, setActiveId] = useState('');
+  const [input, setInput] = useState('');
+  const [opening, setOpening] = useState(false);
+  const [waiting, setWaiting] = useState('');
+  const [error, setError] = useState('');
+  const [over, setOver] = useState(false);
+  const [tab, setTab] = useState<'pdf' | 'chat'>('chat');
+  const [hit, setHit] = useState(0);
+  const picker = useRef<HTMLInputElement>(null);
+  const log = useRef<HTMLDivElement>(null);
+  const area = useRef<HTMLTextAreaElement>(null);
 
-const fmtBytes = (b: number) =>
-  b < 1024 ? b + ' B' : b < 1048576 ? (b/1024).toFixed(1)+' KB' : (b/1048576).toFixed(1)+' MB';
-const fmtTime = (d: Date) =>
-  d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-export default function HomePage() {
-  const [messages,    setMessages]    = useState<Message[]>([]);
-  const [input,       setInput]       = useState('');
-  const [isLoading,   setIsLoading]   = useState(false);
-  const [docs,        setDocs]        = useState<UploadedDoc[]>([]);
-  const [isUploading, setIsUploading] = useState(false);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [activeDocId, setActiveDocId] = useState<string | null>(null);
-  const [showSidebar, setShowSidebar] = useState(false);
-  const [mobileView,  setMobileView]  = useState<'home' | 'chat'>('home');
+  const t = TEXT[lang];
+  const doc = docs.find((d) => d.id === activeId);
 
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const textareaRef    = useRef<HTMLTextAreaElement>(null);
-  const fileInputRef   = useRef<HTMLInputElement>(null);
-
-  const activeDoc = docs.find((d) => d.id === activeDocId) ?? null;
-
+  useEffect(() => { document.documentElement.lang = lang; }, [lang]);
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
-
+    const el = log.current;
+    if (el && doc?.messages.length) (el.lastElementChild as HTMLElement | null)?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }, [doc?.messages.length]);
   useEffect(() => {
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto';
-      textareaRef.current.style.height = Math.min(textareaRef.current.scrollHeight, 120) + 'px';
-    }
+    const el = area.current;
+    if (el) { el.style.height = 'auto'; el.style.height = `${el.scrollHeight}px`; }
   }, [input]);
 
-  const processFile = useCallback(async (file: File) => {
-    if (!file) return;
-    setIsUploading(true);
-    setUploadError(null);
+  const add = useCallback(async (name: string, load: () => Promise<ArrayBuffer>) => {
+    setOpening(true);
+    setError('');
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-      const res  = await fetch('/api/upload', { method: 'POST', body: formData });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Upload failed');
-      const newDoc: UploadedDoc = {
-        id: crypto.randomUUID(), name: file.name,
-        size: file.size, text: data.text, pages: data.pages,
-      };
-      setDocs((prev) => [newDoc, ...prev]);
-      setActiveDocId(newDoc.id);
-      setMessages([]);
-      setMobileView('chat');
-      setShowSidebar(false);
-    } catch (err) {
-      setUploadError(err instanceof Error ? err.message : 'Upload failed');
+      const r = await openPdf(await load());
+      if (!r.text) { setError('eText'); return; }
+      const id = crypto.randomUUID();
+      setDocs((p) => [...p, { id, name, ...r, messages: [] }]);
+      setActiveId(id);
+      setTab('chat');
+      setHit(0);
+    } catch (e) {
+      console.error(e);
+      setError('eOpen');
     } finally {
-      setIsUploading(false);
+      setOpening(false);
     }
   }, []);
 
-  const { getRootProps, getInputProps, isDragActive } = useDropzone({
-    onDrop: (files) => { if (files[0]) processFile(files[0]); },
-    accept: { 'application/pdf': ['.pdf'] },
-    maxSize: 10 * 1024 * 1024,
-    multiple: false,
-    noClick: true,
+  const addFile = (f?: File) => {
+    if (!f) return;
+    if (!/\.pdf$/i.test(f.name)) return setError('eType');
+    if (f.size > MAX_MB * 1048576) return setError('eSize');
+    add(f.name, () => f.arrayBuffer());
+  };
+  const addSample = () => add('sample.pdf', async () => {
+    const r = await fetch('/sample.pdf');
+    if (!r.ok) throw new Error(String(r.status));
+    return r.arrayBuffer();
   });
 
-  const openFilePicker = () => fileInputRef.current?.click();
-  const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) processFile(file);
-    e.target.value = '';
+  const close = (id: string) => {
+    const rest = docs.filter((d) => d.id !== id);
+    setDocs(rest);
+    if (id === activeId) setActiveId(rest[rest.length - 1]?.id ?? '');
   };
 
-  const handleSend = async (text?: string) => {
-    const q = (text ?? input).trim();
-    if (!q || !activeDoc || isLoading) return;
+  const ask = async (text: string) => {
+    const question = text.trim();
+    if (!question || !doc || waiting) return;
+    const { id, messages: history } = doc;
+    const push = (m: Message) => setDocs((p) => p.map((d) => (d.id === id ? { ...d, messages: [...d.messages, m] } : d)));
+    push({ role: 'user', content: question });
     setInput('');
-    const userMsg: Message = {
-      id: crypto.randomUUID(), role: 'user', content: q, timestamp: new Date(),
-    };
-    setMessages((prev) => [...prev, userMsg]);
-    setIsLoading(true);
+    setError('');
+    setWaiting(id);
     try {
-      const res = await fetch('/api/chat', {
+      const r = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          question: q, documentText: activeDoc.text, documentName: activeDoc.name,
-          history: messages.map((m) => ({ role: m.role, content: m.content })),
-        }),
+        body: JSON.stringify({ question, documentText: doc.text, documentName: doc.name, history }),
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed');
-      setMessages((prev) => [...prev, {
-        id: crypto.randomUUID(), role: 'assistant' as const,
-        content: data.answer, timestamp: new Date(),
-      }]);
-    } catch (err) {
-      setMessages((prev) => [...prev, {
-        id: crypto.randomUUID(), role: 'assistant' as const, timestamp: new Date(),
-        content: 'Error: ' + (err instanceof Error ? err.message : 'Unknown error'),
-      }]);
-    } finally { setIsLoading(false); }
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error);
+      push({ role: 'assistant', content: data.answer });
+    } catch (e) {
+      console.error(e);
+      setDocs((p) => p.map((d) => (d.id === id ? { ...d, messages: history } : d)));
+      setInput(question);
+      setError('eChat');
+    } finally {
+      setWaiting('');
+    }
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); }
+  const goTo = (n: number) => {
+    setTab('pdf');
+    setHit(n);
+    requestAnimationFrame(() => requestAnimationFrame(() =>
+      document.getElementById(`page-${n}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })));
   };
 
-  const deleteDoc = (e: React.MouseEvent, docId: string) => {
-    e.stopPropagation();
-    setDocs((p) => p.filter((d) => d.id !== docId));
-    if (activeDocId === docId) { setActiveDocId(null); setMessages([]); setMobileView('home'); }
-  };
+  const message = error && t[error as keyof typeof t];
 
-  // ── shared chat panel ──
-  const renderChat = () => (
-    <div className="flex-1 flex flex-col overflow-hidden">
-      <div className="flex-1 overflow-y-auto px-4 py-5 space-y-4">
-        {messages.length === 0 && activeDoc && (
-          <div className="flex flex-col items-center pt-6">
-            <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-violet-600/20 to-indigo-600/20 border border-violet-500/20 flex items-center justify-center mb-3">
-              <FileText size={26} className="text-violet-400" />
-            </div>
-            <p className="text-white font-semibold">{activeDoc.name}</p>
-            <p className="text-white/40 text-xs mt-1 mb-7">Ready to answer your questions</p>
-            <p className="text-[11px] font-semibold text-white/30 uppercase tracking-widest mb-3 self-start w-full">
-              Suggested
-            </p>
-            <div className="w-full space-y-2">
-              {SUGGESTED_QUESTIONS.map((q) => (
-                <button
-                  key={q}
-                  onClick={() => handleSend(q)}
-                  className="w-full flex items-center gap-3 px-4 py-3 rounded-2xl bg-white/[0.04] border border-white/[0.07] text-left hover:bg-white/[0.07] hover:border-violet-500/30 active:scale-[0.98] transition-all"
-                >
-                  <Sparkles size={13} className="text-violet-400 flex-shrink-0" />
-                  <span className="text-sm text-white/75">{q}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {messages.map((msg) => (
-          <div key={msg.id} className={cn('flex gap-2.5', msg.role === 'user' ? 'justify-end' : 'justify-start')}>
-            {msg.role === 'assistant' && (
-              <div className="w-7 h-7 rounded-full bg-gradient-to-br from-violet-500 to-indigo-600 flex items-center justify-center flex-shrink-0 mt-1 shadow-lg shadow-violet-500/20">
-                <Sparkles size={12} className="text-white" />
-              </div>
-            )}
-            <div className={cn(
-              'max-w-[80%] rounded-2xl px-4 py-3',
-              msg.role === 'user'
-                ? 'bg-gradient-to-br from-violet-600 to-indigo-600 text-white rounded-tr-sm shadow-lg shadow-violet-500/20'
-                : 'bg-white/[0.06] border border-white/[0.08] text-white/90 rounded-tl-sm'
-            )}>
-              {msg.role === 'user' ? (
-                <p className="text-sm leading-relaxed">{msg.content}</p>
-              ) : (
-                <div className="text-sm leading-relaxed prose prose-invert prose-sm max-w-none prose-p:my-1 prose-headings:text-white prose-a:text-violet-400 prose-code:text-violet-300 prose-pre:bg-black/30 prose-pre:rounded-xl">
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm]}
-                    components={{
-                      code({ className, children, ...props }: any) {
-                        const match = /language-(\w+)/.exec(className || '');
-                        return match ? (
-                          <SyntaxHighlighter
-                            style={oneDark}
-                            language={match[1]}
-                            PreTag="div"
-                            className="rounded-xl !text-xs"
-                          >
-                            {String(children).replace(/\n$/, '')}
-                          </SyntaxHighlighter>
-                        ) : (
-                          <code className="bg-white/10 px-1.5 py-0.5 rounded text-xs font-mono" {...props}>
-                            {children}
-                          </code>
-                        );
-                      },
-                    }}
-                  >
-                    {msg.content}
-                  </ReactMarkdown>
-                </div>
-              )}
-              <p className={cn('text-[10px] mt-1.5 select-none', msg.role === 'user' ? 'text-white/50 text-right' : 'text-white/30')}>
-                {fmtTime(msg.timestamp)}
-              </p>
-            </div>
-          </div>
-        ))}
-
-        {isLoading && (
-          <div className="flex gap-2.5 justify-start">
-            <div className="w-7 h-7 rounded-full bg-gradient-to-br from-violet-500 to-indigo-600 flex items-center justify-center flex-shrink-0 mt-1 shadow-lg shadow-violet-500/20">
-              <Sparkles size={12} className="text-white" />
-            </div>
-            <div className="bg-white/[0.06] border border-white/[0.08] rounded-2xl rounded-tl-sm px-4 py-3">
-              <div className="flex gap-1.5 items-center h-5">
-                {[0, 150, 300].map((delay) => (
-                  <div
-                    key={delay}
-                    className="w-1.5 h-1.5 rounded-full bg-violet-400 animate-bounce"
-                    style={{ animationDelay: delay + 'ms' }}
-                  />
-                ))}
-              </div>
-            </div>
-          </div>
-        )}
-        <div ref={messagesEndRef} />
-      </div>
-
-      <div className="px-4 pb-6 pt-3 border-t border-white/[0.06]">
-        <div className="flex items-end gap-2">
-          <div className="flex-1 flex items-end px-4 py-3 rounded-2xl bg-white/[0.05] border border-white/[0.08] focus-within:border-violet-500/50 focus-within:bg-white/[0.07] transition-all">
-            <textarea
-              ref={textareaRef}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder={activeDoc ? 'Ask about the document…' : 'Upload a document first…'}
-              disabled={!activeDoc}
-              rows={1}
-              className="flex-1 bg-transparent text-sm text-white placeholder-white/25 resize-none outline-none leading-relaxed disabled:opacity-40"
-            />
-          </div>
-          <button
-            onClick={() => handleSend()}
-            disabled={!input.trim() || isLoading || !activeDoc}
-            className={cn(
-              'w-11 h-11 rounded-2xl flex items-center justify-center flex-shrink-0 transition-all',
-              input.trim() && !isLoading && activeDoc
-                ? 'bg-gradient-to-br from-violet-600 to-indigo-600 shadow-lg shadow-violet-500/30 hover:scale-105 active:scale-95'
-                : 'bg-white/[0.06] cursor-not-allowed'
-            )}
-          >
-            <Send size={16} className={input.trim() && !isLoading && activeDoc ? 'text-white' : 'text-white/25'} />
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-
-  // ── desktop sidebar ──
-  const renderDesktopSidebar = () => (
-    <div className="w-64 flex-shrink-0 bg-[#13131a] border-r border-white/[0.06] flex flex-col h-full">
-      <div className="px-5 pt-6 pb-4 border-b border-white/[0.06]">
-        <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-violet-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-violet-500/30">
-            <Sparkles size={14} className="text-white" />
-          </div>
-          <div>
-            <p className="font-bold text-white text-sm leading-none">DocuChat AI</p>
-            <p className="text-[10px] text-white/35 mt-0.5">Powered by Gemini 2.0 Flash</p>
-          </div>
-        </div>
-      </div>
-
-      <div className="px-4 py-3 border-b border-white/[0.06]">
-        <button
-          onClick={openFilePicker}
-          disabled={isUploading}
-          className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 text-white text-sm font-semibold hover:opacity-90 active:scale-[0.98] transition-all shadow-lg shadow-violet-500/20 disabled:opacity-60"
-        >
-          {isUploading ? (
-            <>
-              <div className="w-3.5 h-3.5 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-              Uploading…
-            </>
-          ) : (
-            <>
-              <Plus size={15} />
-              New document
-            </>
-          )}
-        </button>
-      </div>
-
-      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
-        {docs.length === 0 ? (
-          <div className="flex flex-col items-center gap-2 py-10">
-            <div className="w-10 h-10 rounded-xl bg-white/[0.04] flex items-center justify-center">
-              <FileText size={18} className="text-white/20" />
-            </div>
-            <p className="text-xs text-white/25 text-center">No documents yet.<br />Upload a PDF to start.</p>
-          </div>
-        ) : (
-          docs.map((doc) => {
-            const isActive = doc.id === activeDocId;
-            return (
-              <button
-                key={doc.id}
-                onClick={() => { setActiveDocId(doc.id); setMessages([]); }}
-                className={cn(
-                  'w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-all group',
-                  isActive ? 'bg-violet-600/15 border border-violet-500/25' : 'hover:bg-white/[0.05] border border-transparent'
-                )}
-              >
-                <div className={cn('w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0', isActive ? 'bg-violet-600/25' : 'bg-white/[0.06]')}>
-                  <FileText size={14} className={isActive ? 'text-violet-400' : 'text-white/40'} />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <p className="text-xs font-medium text-white truncate">{doc.name}</p>
-                  <p className="text-[10px] text-white/35 mt-0.5">
-                    {fmtBytes(doc.size)}{doc.pages ? ' · ' + doc.pages + 'p' : ''}
-                  </p>
-                </div>
-                <button
-                  onClick={(e) => deleteDoc(e, doc.id)}
-                  className="w-6 h-6 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-red-500/20 transition-all"
-                >
-                  <Trash2 size={10} className="text-white/40 hover:text-red-400" />
-                </button>
-              </button>
-            );
-          })
-        )}
-      </div>
-
-      <div className="px-5 py-4 border-t border-white/[0.06]">
-        <p className="text-[10px] text-white/20 text-center">Built with Next.js + Gemini API</p>
-      </div>
-    </div>
-  );
-
-  // ── desktop welcome ──
-  const renderDesktopWelcome = () => (
-    <div className="flex-1 flex flex-col items-center justify-center px-8 pb-12">
-      <div className="max-w-lg w-full">
-        <div className="mb-8 text-center">
-          <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-violet-600/20 to-indigo-600/20 border border-violet-500/20 flex items-center justify-center mx-auto mb-5 shadow-xl shadow-violet-500/10">
-            <Sparkles size={28} className="text-violet-400" />
-          </div>
-          <h1 className="text-3xl font-bold text-white leading-tight">
-            Chat with any<br />
-            <span className="bg-gradient-to-r from-violet-400 to-indigo-400 bg-clip-text text-transparent">
-              PDF document
-            </span>
-          </h1>
-          <p className="text-sm text-white/40 mt-3">
-            Upload a PDF and ask questions in natural language
-          </p>
-        </div>
-
-        <div
-          {...getRootProps()}
-          onClick={openFilePicker}
-          className={cn(
-            'relative rounded-2xl border-2 border-dashed transition-all p-10 flex flex-col items-center gap-4 cursor-pointer',
-            isDragActive
-              ? 'border-violet-500 bg-violet-500/10'
-              : 'border-white/10 bg-white/[0.03] hover:border-violet-500/40 hover:bg-white/[0.05]'
-          )}
-        >
-          <input {...getInputProps()} />
-          <div className={cn('w-16 h-16 rounded-2xl flex items-center justify-center', isDragActive ? 'bg-violet-500/20' : 'bg-white/[0.06]')}>
-            {isUploading
-              ? <div className="w-6 h-6 border-2 border-violet-400 border-t-transparent rounded-full animate-spin" />
-              : <Upload size={24} className={isDragActive ? 'text-violet-400' : 'text-white/40'} />
-            }
-          </div>
-          <div className="text-center">
-            <p className="font-semibold text-white text-base">
-              {isUploading ? 'Uploading…' : isDragActive ? 'Drop to upload' : 'Drop PDF here or click to browse'}
-            </p>
-            <p className="text-white/40 text-xs mt-1">PDF only · Max 10 MB</p>
-          </div>
-          {!isUploading && (
-            <div className="px-6 py-2.5 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 text-white text-sm font-semibold pointer-events-none">
-              Choose file
-            </div>
-          )}
-        </div>
-
-        {uploadError && (
-          <div className="mt-3 flex items-center gap-2 px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/20">
-            <AlertCircle size={14} className="text-red-400 flex-shrink-0" />
-            <p className="text-red-400 text-xs">{uploadError}</p>
-          </div>
-        )}
-
-        <div className="mt-8 grid grid-cols-2 gap-3">
-          {FEATURES.map((f) => (
-            <div key={f.title} className="px-4 py-4 rounded-2xl bg-white/[0.03] border border-white/[0.06] hover:border-violet-500/20 transition-colors">
-              <span className="text-xl">{f.icon}</span>
-              <p className="text-sm font-semibold text-white mt-2">{f.title}</p>
-              <p className="text-[11px] text-white/35 mt-0.5">{f.desc}</p>
+  return (
+    <div
+      className="app"
+      onDragOver={(e) => { e.preventDefault(); setOver(true); }}
+      onDragLeave={(e) => { if (!e.relatedTarget) setOver(false); }}
+      onDrop={(e) => { e.preventDefault(); setOver(false); addFile(e.dataTransfer.files[0]); }}
+    >
+      <input ref={picker} type="file" accept="application/pdf,.pdf" hidden onChange={(e) => { addFile(e.target.files?.[0]); e.target.value = ''; }} />
+      <header className="top">
+        <strong>DocuChat AI</strong>
+        <div className="docs">
+          {docs.map((d) => (
+            <div key={d.id} className="doc" data-on={d.id === activeId}>
+              <button onClick={() => { setActiveId(d.id); setHit(0); }}><FileText size={16} /><span>{d.name}</span></button>
+              <button onClick={() => close(d.id)} aria-label={`${t.remove}: ${d.name}`}><X size={15} /></button>
             </div>
           ))}
         </div>
-      </div>
-    </div>
-  );
+        {doc && <button className="btn" onClick={() => picker.current?.click()} disabled={opening}><Plus size={16} />{opening ? t.loading : t.add}</button>}
+        <button className="btn" onClick={() => setLang(lang === 'ja' ? 'en' : 'ja')}>{lang === 'ja' ? 'English' : '日本語'}</button>
+      </header>
 
-  // ── desktop chat header ──
-  const renderDesktopChatHeader = () => (
-    <div className="px-6 py-4 border-b border-white/[0.06] bg-[#0c0c10]/80 backdrop-blur-md flex items-center gap-4 flex-shrink-0">
-      <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-violet-600/20 to-indigo-600/20 border border-violet-500/20 flex items-center justify-center">
-        <FileText size={16} className="text-violet-400" />
-      </div>
-      <div className="flex-1 min-w-0">
-        <p className="text-sm font-semibold text-white truncate">{activeDoc?.name}</p>
-        <p className="text-[11px] text-white/35">
-          {fmtBytes(activeDoc?.size ?? 0)}{activeDoc?.pages ? ' · ' + activeDoc.pages + ' pages' : ''}
-        </p>
-      </div>
-      <button
-        onClick={() => setMessages([])}
-        className="px-3 py-1.5 rounded-lg bg-white/[0.05] border border-white/[0.08] text-xs text-white/50 hover:text-white hover:bg-white/[0.09] transition-all"
-      >
-        Clear chat
-      </button>
-    </div>
-  );
-
-  // ── mobile sidebar drawer ──
-  const renderMobileSidebar = () => (
-    <div className="absolute inset-0 z-50 flex">
-      <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setShowSidebar(false)} />
-      <div className="relative z-10 w-[78vw] max-w-[300px] bg-[#13131a] h-full flex flex-col shadow-2xl pt-12">
-        <div className="px-5 pb-4 border-b border-white/[0.06]">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-violet-500 to-indigo-600 flex items-center justify-center shadow-lg shadow-violet-500/30">
-                <Sparkles size={14} className="text-white" />
-              </div>
+      {!doc ? (
+        <main className="home">
+          <div>
+            <h1>{t.title}</h1>
+            <p>{t.lead}</p>
+            <div className="drop" data-over={over}>
+              <p>{opening ? t.loading : t.drop}</p>
               <div>
-                <p className="font-bold text-white text-sm leading-none">DocuChat AI</p>
-                <p className="text-[10px] text-white/35 mt-0.5">Powered by Gemini 2.0 Flash</p>
+                <button className="btn f" disabled={opening} onClick={() => picker.current?.click()}>{t.pick}</button>
+                <button className="btn" disabled={opening} onClick={addSample}>{t.sample}</button>
               </div>
             </div>
-            <button
-              onClick={() => setShowSidebar(false)}
-              className="w-8 h-8 rounded-full bg-white/[0.06] flex items-center justify-center hover:bg-white/[0.1] transition-colors"
-            >
-              <X size={14} className="text-white/60" />
-            </button>
+            {message && <p className="err" role="alert">{message}</p>}
+            <p className="small">{t.note}</p>
           </div>
-        </div>
-
-        <div className="px-4 py-3 border-b border-white/[0.06]">
-          <button
-            onClick={() => { setShowSidebar(false); openFilePicker(); }}
-            disabled={isUploading}
-            className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 text-white text-sm font-semibold hover:opacity-90 active:scale-[0.98] transition-all shadow-lg shadow-violet-500/20 disabled:opacity-60"
-          >
-            {isUploading ? (
-              <>
-                <div className="w-3.5 h-3.5 border-2 border-white/40 border-t-white rounded-full animate-spin" />
-                Uploading…
-              </>
-            ) : (
-              <>
-                <Plus size={15} />
-                New document
-              </>
-            )}
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
-          {docs.length === 0 ? (
-            <div className="flex flex-col items-center gap-2 py-10">
-              <FileText size={18} className="text-white/20" />
-              <p className="text-xs text-white/25 text-center">No documents yet.<br />Upload a PDF to start.</p>
-            </div>
-          ) : (
-            docs.map((doc) => {
-              const isActive = doc.id === activeDocId;
-              return (
-                <button
-                  key={doc.id}
-                  onClick={() => { setActiveDocId(doc.id); setMessages([]); setMobileView('chat'); setShowSidebar(false); }}
-                  className={cn(
-                    'w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-left transition-all group',
-                    isActive ? 'bg-violet-600/15 border border-violet-500/25' : 'hover:bg-white/[0.05] border border-transparent'
-                  )}
-                >
-                  <div className={cn('w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0', isActive ? 'bg-violet-600/25' : 'bg-white/[0.06]')}>
-                    <FileText size={14} className={isActive ? 'text-violet-400' : 'text-white/40'} />
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <p className="text-xs font-medium text-white truncate">{doc.name}</p>
-                    <p className="text-[10px] text-white/35 mt-0.5">
-                      {fmtBytes(doc.size)}{doc.pages ? ' · ' + doc.pages + 'p' : ''}
-                    </p>
-                  </div>
-                  <button
-                    onClick={(e) => deleteDoc(e, doc.id)}
-                    className="w-6 h-6 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-red-500/20 transition-all"
-                  >
-                    <Trash2 size={10} className="text-white/40 hover:text-red-400" />
-                  </button>
-                </button>
-              );
-            })
-          )}
-        </div>
-
-        <div className="px-5 py-4 border-t border-white/[0.06]">
-          <p className="text-[10px] text-white/20 text-center">Built with Next.js + Gemini API</p>
-        </div>
-      </div>
-    </div>
-  );
-
-  // ── mobile home ──
-  const renderMobileHome = () => (
-    <div className="flex-1 flex flex-col overflow-hidden">
-      <div className="px-5 pt-14 pb-3 flex items-center justify-between flex-shrink-0">
-        <div className="flex items-center gap-2">
-          <div className="w-7 h-7 rounded-xl bg-gradient-to-br from-violet-500 to-indigo-600 flex items-center justify-center">
-            <Sparkles size={12} className="text-white" />
+        </main>
+      ) : (
+        <main className="work" data-tab={tab}>
+          <div className="tabs">
+            <button aria-pressed={tab === 'pdf'} onClick={() => setTab('pdf')}>{t.pdf}</button>
+            <button aria-pressed={tab === 'chat'} onClick={() => setTab('chat')}>{t.chat}</button>
           </div>
-          <span className="font-bold text-white text-sm">DocuChat AI</span>
-        </div>
-        <button
-          onClick={() => setShowSidebar(true)}
-          className="w-9 h-9 rounded-full bg-white/[0.06] flex items-center justify-center"
-        >
-          <Menu size={16} className="text-white/70" />
-        </button>
-      </div>
-
-      <div className="flex-1 overflow-y-auto">
-        <div className="px-5 pt-4 pb-5">
-          <h1 className="text-[26px] font-bold text-white leading-tight">
-            Chat with any<br />
-            <span className="bg-gradient-to-r from-violet-400 to-indigo-400 bg-clip-text text-transparent">
-              PDF document
-            </span>
-          </h1>
-          <p className="text-sm text-white/40 mt-2">Upload a PDF and ask questions in natural language</p>
-        </div>
-
-        <div className="px-5 mb-6">
-          <button
-            onClick={openFilePicker}
-            disabled={isUploading}
-            className="w-full rounded-2xl border-2 border-dashed border-white/10 bg-white/[0.03] p-8 flex flex-col items-center gap-4 active:scale-[0.98] transition-all disabled:opacity-60"
-          >
-            <div className="w-16 h-16 rounded-2xl bg-white/[0.06] flex items-center justify-center">
-              {isUploading
-                ? <div className="w-6 h-6 border-2 border-violet-400 border-t-transparent rounded-full animate-spin" />
-                : <Upload size={24} className="text-white/40" />
-              }
-            </div>
-            <div className="text-center">
-              <p className="font-semibold text-white text-base">
-                {isUploading ? 'Uploading…' : 'Tap to upload PDF'}
-              </p>
-              <p className="text-white/40 text-xs mt-1">Max 10 MB</p>
-            </div>
-            {!isUploading && (
-              <div className="px-6 py-2.5 rounded-full bg-gradient-to-r from-violet-600 to-indigo-600 text-white text-sm font-semibold pointer-events-none">
-                Choose file
-              </div>
-            )}
-          </button>
-          {uploadError && (
-            <div className="mt-3 flex items-center gap-2 px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/20">
-              <AlertCircle size={14} className="text-red-400 flex-shrink-0" />
-              <p className="text-red-400 text-xs">{uploadError}</p>
-            </div>
-          )}
-        </div>
-
-        {docs.length > 0 && (
-          <div className="px-5 mb-6">
-            <p className="text-[11px] font-semibold text-white/30 uppercase tracking-widest mb-3">Recent</p>
-            <div className="space-y-2">
-              {docs.slice(0, 3).map((doc) => (
-                <button
-                  key={doc.id}
-                  onClick={() => { setActiveDocId(doc.id); setMessages([]); setMobileView('chat'); }}
-                  className="w-full flex items-center gap-3 px-4 py-3.5 rounded-2xl bg-white/[0.04] border border-white/[0.07] active:scale-[0.98] transition-all hover:border-violet-500/30"
-                >
-                  <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-violet-600/20 to-indigo-600/20 flex items-center justify-center flex-shrink-0">
-                    <FileText size={18} className="text-violet-400" />
-                  </div>
-                  <div className="flex-1 min-w-0 text-left">
-                    <p className="text-sm font-medium text-white truncate">{doc.name}</p>
-                    <p className="text-[11px] text-white/35">
-                      {fmtBytes(doc.size)}{doc.pages ? ' · ' + doc.pages + ' pages' : ''}
-                    </p>
-                  </div>
-                  <ArrowLeft size={14} className="text-white/25 rotate-180 flex-shrink-0" />
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div className="px-5 mb-10">
-          <p className="text-[11px] font-semibold text-white/30 uppercase tracking-widest mb-3">Features</p>
-          <div className="grid grid-cols-2 gap-3">
-            {FEATURES.map((f) => (
-              <div key={f.title} className="px-4 py-4 rounded-2xl bg-white/[0.03] border border-white/[0.06]">
-                <span className="text-xl">{f.icon}</span>
-                <p className="text-sm font-semibold text-white mt-2">{f.title}</p>
-                <p className="text-[11px] text-white/35 mt-0.5">{f.desc}</p>
-              </div>
+          <div className="view" key={doc.id}>
+            {Array.from({ length: doc.pdf.numPages }, (_, i) => (
+              <Page key={i} pdf={doc.pdf} n={i + 1} ratio={doc.ratio} hit={hit === i + 1} />
             ))}
           </div>
-        </div>
-      </div>
-    </div>
-  );
-
-  // ── mobile chat ──
-  const renderMobileChat = () => (
-    <div className="flex-1 flex flex-col overflow-hidden">
-      <div className="px-4 pt-12 pb-3 flex items-center gap-3 border-b border-white/[0.06] bg-[#0c0c10]/90 backdrop-blur-md flex-shrink-0">
-        <button
-          onClick={() => setMobileView('home')}
-          className="w-9 h-9 rounded-full bg-white/[0.06] flex items-center justify-center"
-        >
-          <ArrowLeft size={16} className="text-white/80" />
-        </button>
-        {activeDoc ? (
-          <div className="flex-1 min-w-0">
-            <p className="text-sm font-semibold text-white truncate">{activeDoc.name}</p>
-            <p className="text-[11px] text-white/35">
-              {fmtBytes(activeDoc.size)}{activeDoc.pages ? ' · ' + activeDoc.pages + 'p' : ''}
-            </p>
-          </div>
-        ) : (
-          <button
-            onClick={openFilePicker}
-            className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-violet-600/20 border border-violet-500/30 text-xs text-violet-300"
-          >
-            <Paperclip size={12} />
-            Upload PDF
-          </button>
-        )}
-        <button
-          onClick={() => setShowSidebar(true)}
-          className="w-9 h-9 rounded-full bg-white/[0.06] flex items-center justify-center"
-        >
-          <Menu size={16} className="text-white/70" />
-        </button>
-      </div>
-      {renderChat()}
-    </div>
-  );
-
-  // ══════════════ ROOT RENDER ══════════════
-  return (
-    <div
-      className="fixed inset-0 bg-[#0c0c10] text-white overflow-hidden"
-      style={{ fontFamily: 'Inter, -apple-system, sans-serif' }}
-    >
-      {/* hidden file input — shared by all upload buttons */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".pdf,application/pdf"
-        className="hidden"
-        onChange={onFileChange}
-      />
-
-      {/* DESKTOP (md+) */}
-      <div className="hidden md:flex h-full">
-        {renderDesktopSidebar()}
-        <div className="flex-1 flex flex-col overflow-hidden">
-          {activeDoc ? (
-            <>
-              {renderDesktopChatHeader()}
-              {renderChat()}
-            </>
-          ) : (
-            renderDesktopWelcome()
-          )}
-        </div>
-      </div>
-
-      {/* MOBILE (< md) */}
-      <div className="flex md:hidden flex-col h-full">
-        {showSidebar && renderMobileSidebar()}
-        {mobileView === 'home' ? renderMobileHome() : renderMobileChat()}
-      </div>
+          <section className="chat">
+            <div className="log" ref={log} aria-live="polite">
+              {!doc.messages.length && (
+                <>
+                  <h2>{t.ask}</h2>
+                  <div className="sug">{t.sug.map((s) => <button key={s} onClick={() => ask(s)}>{s}</button>)}</div>
+                </>
+              )}
+              {doc.messages.map((m, i) => m.role === 'user' ? (
+                <div key={i} className="q">{m.content}</div>
+              ) : (
+                <div key={i} className="a">
+                  <ReactMarkdown
+                    remarkPlugins={[remarkGfm]}
+                    components={{
+                      a: ({ href, children }) => {
+                        const n = Number(/^#page-(\d+)$/.exec(href ?? '')?.[1]);
+                        return n >= 1 && n <= doc.pdf.numPages
+                          ? <button className="cite" onClick={() => goTo(n)}>{children}</button>
+                          : <span>{children}</span>;
+                      },
+                    }}
+                  >
+                    {linkPages(m.content)}
+                  </ReactMarkdown>
+                </div>
+              ))}
+              {waiting === doc.id && <p className="wait">{t.wait}</p>}
+              {message && <p className="err" role="alert">{message}</p>}
+            </div>
+            <div className="ask">
+              <form onSubmit={(e) => { e.preventDefault(); ask(input); }}>
+                <textarea
+                  ref={area} rows={1} value={input} placeholder={t.ask} aria-label={t.ask}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); ask(input); } }}
+                />
+                <button type="submit" aria-label={t.send} disabled={!input.trim() || !!waiting}><ArrowUp size={20} /></button>
+              </form>
+            </div>
+          </section>
+        </main>
+      )}
     </div>
   );
 }
