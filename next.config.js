@@ -1,13 +1,8 @@
 /** @type {import('next').NextConfig} */
-const nextConfig = {
-    experimental: {
-    serverComponentsExternalPackages: ['pdf-parse'],
-      },
-        api: {
-    bodyParser: {
-      sizeLimit: '10mb',
-        },
-        },
+module.exports = {
+  webpack: (config) => {
+    // pdfjs-dist only needs "canvas" when it runs in Node
+    config.resolve.alias.canvas = false;
+    return config;
+  },
 };
-
-module.exports = nextConfig;
